@@ -44,6 +44,7 @@ current_base_path="/"
 current_cert_file=""
 current_key_file=""
 current_cert_host=""
+website_backend="caddy"
 current_nginx_proxy_enabled="false"
 current_nginx_proxy_host=""
 current_nginx_proxy_https="false"
@@ -536,6 +537,7 @@ load_panel_settings() {
     [[ -z "${current_base_path}" ]] && current_base_path="/"
     [[ -z "${current_nginx_proxy_enabled}" ]] && current_nginx_proxy_enabled="false"
     [[ -z "${current_nginx_proxy_https}" ]] && current_nginx_proxy_https="false"
+    website_backend=$(resolve_web_server "${setting_dump}")
     current_cert_host="$(extract_certificate_primary_host "${current_cert_file}")"
 }
 
@@ -585,7 +587,7 @@ show_ssh_tunnel_info() {
     ssh_port="$(current_ssh_port)"
     local_link="http://127.0.0.1:${local_port}${current_base_path}"
 
-    echo -e "SSH 隧道访问: ${yellow}当前未配置 HTTPS 证书，也未启用 Nginx 反代，建议先通过 SSH 隧道安全访问${plain}"
+    echo -e "SSH 隧道访问: ${yellow}当前未配置 HTTPS 证书，也未启用 $(web_server_name) 反代，建议先通过 SSH 隧道安全访问${plain}"
     echo -e "自动识别 SSH 端口: ${blue}${ssh_port}${plain}"
     echo -e "本地访问链接: ${blue}${local_link}${plain}"
     if [[ -n "${ipv4}" ]]; then
@@ -678,7 +680,7 @@ uninstall() {
         return 0
     fi
 
-    confirm "是否同时彻底清理伪装网站环境？这会删除 sx-ui 托管站点、关联数据库、默认站点包装、SNI 分流和网站附加配置，但不会卸载系统 nginx/php/mysql 软件包。" "n"
+    confirm "是否同时彻底清理伪装网站环境？这会移除 sx-ui 托管的 Caddy 网站服务、站点、关联数据库、SNI 分流和网站附加配置，不会卸载系统软件包。" "n"
     if [[ $? == 0 ]]; then
         cleanup_camouflage="y"
     fi
@@ -979,8 +981,10 @@ show_status() {
     show_enable_status
     show_xray_status
     show_singbox_status
-    if panel_has_reverse_proxy; then
-        show_nginx_status
+    if [[ "$website_backend" == "unknown" ]]; then
+        echo -e "网站服务状态: ${yellow}无法识别，请检查网站配置${plain}"
+    elif panel_has_reverse_proxy || [[ -f /etc/sx-ui-caddy/active ]]; then
+        show_web_server_status
     fi
 }
 
@@ -1016,15 +1020,44 @@ show_singbox_status() {
     fi
 }
 
-check_nginx_status() {
-    systemctl is-active --quiet nginx >/dev/null 2>&1
+resolve_web_server() {
+    local backend
+    backend=$(awk -F': ' '$1=="webServer"{print $2; exit}' <<< "$1")
+    if [[ -f /etc/sx-ui-caddy/active ]]; then
+        echo "caddy"
+    elif [[ -n "$backend" ]]; then
+        echo "$backend"
+    elif panel_has_reverse_proxy; then
+        # Older panels do not report webServer and used Nginx for existing proxies.
+        echo "nginx"
+    else
+        echo "caddy"
+    fi
 }
 
-show_nginx_status() {
-    if check_nginx_status; then
-        echo -e "nginx 状态: ${green}运行中${plain}"
+web_server_name() {
+    case "$website_backend" in
+        nginx) echo "Nginx" ;;
+        caddy) echo "Caddy" ;;
+        *) echo "网站服务" ;;
+    esac
+}
+
+check_web_server_status() {
+    local unit
+    case "$website_backend" in
+        nginx) unit=nginx ;;
+        caddy) unit=sx-ui-caddy ;;
+        *) return 1 ;;
+    esac
+    systemctl is-active --quiet "$unit" >/dev/null 2>&1
+}
+
+show_web_server_status() {
+    if check_web_server_status; then
+        echo -e "$(web_server_name) 状态: ${green}运行中${plain}"
     else
-        echo -e "nginx 状态: ${red}未运行${plain}"
+        echo -e "$(web_server_name) 状态: ${red}未运行${plain}"
     fi
 }
 
@@ -1053,7 +1086,7 @@ show_panel_summary() {
     echo -e "面板端口: ${green}${current_port}${plain}"
     echo -e "面板根路径: ${green}${current_base_path}${plain}"
     if panel_has_reverse_proxy; then
-        echo -e "访问方式: ${green}Nginx 反代${plain}"
+        echo -e "访问方式: ${green}$(web_server_name) 反代${plain}"
         if [[ -n "${current_nginx_proxy_host}" ]]; then
             if [[ "${current_nginx_proxy_https}" == "true" ]]; then
                 echo -e "反代域名: ${green}https://${current_nginx_proxy_host}${current_base_path}${plain}"

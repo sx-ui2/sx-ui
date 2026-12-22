@@ -41,6 +41,7 @@ panel_port=""
 panel_base_path=""
 panel_cert_enabled=0
 panel_cert_host=""
+website_backend="caddy"
 panel_nginx_proxy_enabled="false"
 panel_nginx_proxy_host=""
 panel_nginx_proxy_https="false"
@@ -552,8 +553,37 @@ check_singbox_runtime_status() {
     pgrep -f "sing-box-linux" >/dev/null 2>&1
 }
 
-check_nginx_runtime_status() {
-    systemctl is-active --quiet nginx >/dev/null 2>&1
+resolve_web_server() {
+    local backend
+    backend=$(awk -F': ' '$1=="webServer"{print $2; exit}' <<< "$1")
+    if [[ -f /etc/sx-ui-caddy/active ]]; then
+        echo "caddy"
+    elif [[ -n "$backend" ]]; then
+        echo "$backend"
+    elif panel_has_reverse_proxy; then
+        # Older panels do not report webServer and used Nginx for existing proxies.
+        echo "nginx"
+    else
+        echo "caddy"
+    fi
+}
+
+web_server_name() {
+    case "$website_backend" in
+        nginx) echo "Nginx" ;;
+        caddy) echo "Caddy" ;;
+        *) echo "网站服务" ;;
+    esac
+}
+
+check_web_server_status() {
+    local unit
+    case "$website_backend" in
+        nginx) unit=nginx ;;
+        caddy) unit=sx-ui-caddy ;;
+        *) return 1 ;;
+    esac
+    systemctl is-active --quiet "$unit" >/dev/null 2>&1
 }
 
 enable_panel_autostart() {
@@ -707,6 +737,7 @@ load_current_panel_settings() {
     [[ -z "${panel_base_path}" ]] && panel_base_path="/"
     [[ -z "${panel_nginx_proxy_enabled}" ]] && panel_nginx_proxy_enabled="false"
     [[ -z "${panel_nginx_proxy_https}" ]] && panel_nginx_proxy_https="false"
+    website_backend=$(resolve_web_server "${setting_dump}")
     if [[ -n "${cert_file}" && -n "${key_file}" && -f "${cert_file}" && -f "${key_file}" ]]; then
         panel_cert_enabled=1
         panel_cert_host="$(extract_certificate_primary_host "${cert_file}")"
@@ -738,7 +769,7 @@ allow_panel_port_when_safe() {
     fi
 
     if panel_has_reverse_proxy; then
-        yellow "已启用 Nginx 反代，跳过自动放行面板直连端口 ${panel_port}。"
+        yellow "已启用 $(web_server_name) 反代，跳过自动放行面板直连端口 ${panel_port}。"
         return 0
     fi
 
@@ -759,7 +790,7 @@ show_ssh_tunnel_info() {
     local_link="http://127.0.0.1:${local_port}${path_display}"
 
     echo "----------------------------------------------"
-    yellow "当前未配置 HTTPS 证书，也未启用 Nginx 反代。"
+    yellow "当前未配置 HTTPS 证书，也未启用 $(web_server_name) 反代。"
     yellow "建议先通过 SSH 本地隧道安全访问面板，再进入“证书管理”为面板配置 HTTPS。"
     echo -e "自动识别 SSH 端口：${blue}${ssh_port}${plain}"
     echo -e "本地访问链接：${blue}${local_link}${plain}"
@@ -1077,11 +1108,13 @@ show_finish_message() {
     else
         echo -e "sing-box 状态：${red}未运行${plain}"
     fi
-    if panel_has_reverse_proxy; then
-        if check_nginx_runtime_status; then
-            echo -e "nginx 状态：${green}运行中${plain}"
+    if [[ "$website_backend" == "unknown" ]]; then
+        echo -e "网站服务状态：${yellow}无法识别，请检查网站配置${plain}"
+    elif panel_has_reverse_proxy || [[ -f /etc/sx-ui-caddy/active ]]; then
+        if check_web_server_status; then
+            echo -e "$(web_server_name) 状态：${green}运行中${plain}"
         else
-            echo -e "nginx 状态：${red}未运行${plain}"
+            echo -e "$(web_server_name) 状态：${red}未运行${plain}"
         fi
     fi
     echo "----------------------------------------------"
@@ -1099,7 +1132,7 @@ show_finish_message() {
     echo -e "面板端口：${green}${panel_port}${plain}"
     echo -e "面板根路径：${green}${path_display}${plain}"
     if panel_has_reverse_proxy; then
-        echo -e "访问方式：${green}Nginx 反代${plain}"
+        echo -e "访问方式：${green}$(web_server_name) 反代${plain}"
         echo -e "反代域名：${green}${proxy_protocol}://${panel_nginx_proxy_host}${path_display}${plain}"
         echo -e "反代登录：${blue}${proxy_protocol}://${panel_nginx_proxy_host}${path_display}${plain}"
     elif panel_has_https; then
