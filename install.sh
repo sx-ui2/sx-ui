@@ -41,7 +41,6 @@ panel_port=""
 panel_base_path=""
 panel_cert_enabled=0
 panel_cert_host=""
-website_backend="caddy"
 panel_nginx_proxy_enabled="false"
 panel_nginx_proxy_host=""
 panel_nginx_proxy_https="false"
@@ -50,8 +49,6 @@ v4=""
 v6=""
 wgcfv4=""
 wgcfv6=""
-managed_singbox_repo="sx-ui2/sx-ui-runtime"
-managed_singbox_tag_prefix="sing-box-stats-v"
 ssh_tunnel_local_port="18080"
 post_install_exit_code=10
 
@@ -197,14 +194,6 @@ version_lt() {
     [[ -z "${left}" || -z "${right}" ]] && return 1
     [[ "${left}" == "${right}" ]] && return 1
     [[ "$(printf '%s\n%s\n' "${left}" "${right}" | sort -V | head -n 1)" == "${left}" ]]
-}
-
-resolve_latest_managed_singbox_release() {
-    curl -Ls "https://api.github.com/repos/${managed_singbox_repo}/releases?per_page=50" \
-        | grep '"tag_name":' \
-        | sed -E 's/.*"([^"]+)".*/\1/' \
-        | grep "^${managed_singbox_tag_prefix}" \
-        | head -n 1
 }
 
 random_string() {
@@ -545,45 +534,16 @@ check_panel_boot_enabled() {
     [[ "$(systemctl is-enabled sx-ui 2>/dev/null)" == "enabled" ]]
 }
 
-check_xray_runtime_status() {
-    pgrep -f "xray-linux" >/dev/null 2>&1
+check_mihomo_runtime_status() {
+    pgrep -f "mihomo-linux-" >/dev/null 2>&1
 }
 
-check_singbox_runtime_status() {
-    pgrep -f "sing-box-linux" >/dev/null 2>&1
+check_naive_nginx_runtime_status() {
+    pgrep -f 'nginx-naive-linux-[^ ]+ -p [^ ]+ -c nginx.conf' >/dev/null 2>&1
 }
 
-resolve_web_server() {
-    local backend
-    backend=$(awk -F': ' '$1=="webServer"{print $2; exit}' <<< "$1")
-    if [[ -f /etc/sx-ui-caddy/active ]]; then
-        echo "caddy"
-    elif [[ -n "$backend" ]]; then
-        echo "$backend"
-    elif panel_has_reverse_proxy; then
-        # Older panels do not report webServer and used Nginx for existing proxies.
-        echo "nginx"
-    else
-        echo "caddy"
-    fi
-}
-
-web_server_name() {
-    case "$website_backend" in
-        nginx) echo "Nginx" ;;
-        caddy) echo "Caddy" ;;
-        *) echo "网站服务" ;;
-    esac
-}
-
-check_web_server_status() {
-    local unit
-    case "$website_backend" in
-        nginx) unit=nginx ;;
-        caddy) unit=sx-ui-caddy ;;
-        *) return 1 ;;
-    esac
-    systemctl is-active --quiet "$unit" >/dev/null 2>&1
+check_nginx_runtime_status() {
+    systemctl is-active --quiet nginx >/dev/null 2>&1
 }
 
 enable_panel_autostart() {
@@ -594,63 +554,6 @@ enable_panel_autostart() {
     fi
 }
 
-install_managed_singbox_runtime() {
-    local release_tag=""
-    local version=""
-    local archive_name=""
-    local archive_url=""
-    local extract_dir=""
-    local tmp_dir=""
-
-    if [[ "${arch}" != "amd64" && "${arch}" != "arm64" ]]; then
-        yellow "当前架构 ${arch} 暂不支持自动替换为 sing-box stats 内核，已跳过。"
-        return 0
-    fi
-
-    release_tag="$(resolve_latest_managed_singbox_release)"
-    if [[ -z "${release_tag}" ]]; then
-        yellow "未找到可用的 sing-box stats release，保留安装包内的 sing-box 内核。"
-        return 0
-    fi
-
-    version="${release_tag#${managed_singbox_tag_prefix}}"
-    archive_name="sing-box-${version}-linux-${arch}-stats.tar.gz"
-    archive_url="https://github.com/${managed_singbox_repo}/releases/download/${release_tag}/${archive_name}"
-    tmp_dir="/tmp/sx-ui-singbox-stats-${arch}"
-    extract_dir="${tmp_dir}/sing-box-${version}-linux-${arch}-stats"
-
-    rm -rf "${tmp_dir}"
-    mkdir -p "${tmp_dir}"
-
-    yellow "同步 sing-box stats 内核 ${version} (${arch})..."
-    if ! wget -N --no-check-certificate -O "${tmp_dir}/${archive_name}" "${archive_url}"; then
-        yellow "下载 sing-box stats 内核失败，保留安装包内的 sing-box 内核。"
-        rm -rf "${tmp_dir}"
-        return 0
-    fi
-
-    if ! tar zxf "${tmp_dir}/${archive_name}" -C "${tmp_dir}"; then
-        yellow "解压 sing-box stats 内核失败，保留安装包内的 sing-box 内核。"
-        rm -rf "${tmp_dir}"
-        return 0
-    fi
-
-    if [[ ! -f "${extract_dir}/sing-box" ]]; then
-        yellow "sing-box stats 内核文件缺失，保留安装包内的 sing-box 内核。"
-        rm -rf "${tmp_dir}"
-        return 0
-    fi
-
-    cp -f "${extract_dir}/sing-box" "/usr/local/sx-ui/bin/sing-box-linux-${arch}"
-    if [[ -f "${extract_dir}/libcronet.so" ]]; then
-        cp -f "${extract_dir}/libcronet.so" "/usr/local/sx-ui/bin/libcronet.so"
-        chmod +x "/usr/local/sx-ui/bin/libcronet.so" 2>/dev/null || true
-    fi
-    chmod +x "/usr/local/sx-ui/bin/sing-box-linux-${arch}" 2>/dev/null || true
-    rm -rf "${tmp_dir}"
-    green "已切换为支持流量统计的 sing-box stats 内核 ${version}。"
-}
-
 preserve_runtime_binaries() {
     local source_bin_dir="/usr/local/sx-ui/bin"
     local preserve_dir="$1"
@@ -659,14 +562,9 @@ preserve_runtime_binaries() {
     [[ -d "${source_bin_dir}" ]] || return 0
 
     mkdir -p "${preserve_dir}"
-    for file in \
-        "xray-linux-${arch}" \
-        "sing-box-linux-${arch}" \
-        "sing-box-linux-${arch}-build-info.json" \
-        "masque-warp-linux-${arch}" \
-        "libcronet.so"; do
+    for file in "masque-warp-linux-${arch}" masque-warp-config.json usque-config.json usque-state.json; do
         if [[ -f "${source_bin_dir}/${file}" ]]; then
-            cp -f "${source_bin_dir}/${file}" "${preserve_dir}/${file}"
+            cp -f "${source_bin_dir}/${file}" "${preserve_dir}/${file}" || exit 1
         fi
     done
 }
@@ -679,21 +577,14 @@ restore_runtime_binaries() {
     [[ -d "${preserve_dir}" ]] || return 0
 
     mkdir -p "${target_bin_dir}"
-    for file in \
-        "xray-linux-${arch}" \
-        "sing-box-linux-${arch}" \
-        "sing-box-linux-${arch}-build-info.json" \
-        "masque-warp-linux-${arch}" \
-        "libcronet.so"; do
+    for file in "masque-warp-linux-${arch}" masque-warp-config.json usque-config.json usque-state.json; do
         if [[ -f "${preserve_dir}/${file}" ]]; then
-            cp -f "${preserve_dir}/${file}" "${target_bin_dir}/${file}"
+            cp -f "${preserve_dir}/${file}" "${target_bin_dir}/${file}" || exit 1
         fi
     done
 
-    chmod +x "${target_bin_dir}/xray-linux-${arch}" 2>/dev/null || true
-    chmod +x "${target_bin_dir}/sing-box-linux-${arch}" 2>/dev/null || true
+    chmod +x "${target_bin_dir}/nginx-naive-linux-${arch}" 2>/dev/null || true
     chmod +x "${target_bin_dir}/masque-warp-linux-${arch}" 2>/dev/null || true
-    chmod +x "${target_bin_dir}/libcronet.so" 2>/dev/null || true
 }
 
 normalize_base_path() {
@@ -737,7 +628,6 @@ load_current_panel_settings() {
     [[ -z "${panel_base_path}" ]] && panel_base_path="/"
     [[ -z "${panel_nginx_proxy_enabled}" ]] && panel_nginx_proxy_enabled="false"
     [[ -z "${panel_nginx_proxy_https}" ]] && panel_nginx_proxy_https="false"
-    website_backend=$(resolve_web_server "${setting_dump}")
     if [[ -n "${cert_file}" && -n "${key_file}" && -f "${cert_file}" && -f "${key_file}" ]]; then
         panel_cert_enabled=1
         panel_cert_host="$(extract_certificate_primary_host "${cert_file}")"
@@ -769,7 +659,7 @@ allow_panel_port_when_safe() {
     fi
 
     if panel_has_reverse_proxy; then
-        yellow "已启用 $(web_server_name) 反代，跳过自动放行面板直连端口 ${panel_port}。"
+        yellow "已启用 Nginx 反代，跳过自动放行面板直连端口 ${panel_port}。"
         return 0
     fi
 
@@ -790,7 +680,7 @@ show_ssh_tunnel_info() {
     local_link="http://127.0.0.1:${local_port}${path_display}"
 
     echo "----------------------------------------------"
-    yellow "当前未配置 HTTPS 证书，也未启用 $(web_server_name) 反代。"
+    yellow "当前未配置 HTTPS 证书，也未启用 Nginx 反代。"
     yellow "建议先通过 SSH 本地隧道安全访问面板，再进入“证书管理”为面板配置 HTTPS。"
     echo -e "自动识别 SSH 端口：${blue}${ssh_port}${plain}"
     echo -e "本地访问链接：${blue}${local_link}${plain}"
@@ -1098,23 +988,21 @@ show_finish_message() {
     else
         echo -e "开机自启：${red}未启用${plain}"
     fi
-    if check_xray_runtime_status; then
-        echo -e "xray 状态：${green}运行中${plain}"
+    if check_mihomo_runtime_status; then
+        echo -e "Mihomo 状态：${green}运行中${plain}"
     else
-        echo -e "xray 状态：${red}未运行${plain}"
+        echo -e "Mihomo 状态：${red}未运行${plain}"
     fi
-    if check_singbox_runtime_status; then
-        echo -e "sing-box 状态：${green}运行中${plain}"
+    if check_naive_nginx_runtime_status; then
+        echo -e "Naive(Nginx) 状态：${green}运行中${plain}"
     else
-        echo -e "sing-box 状态：${red}未运行${plain}"
+        echo -e "Naive(Nginx) 状态：${red}未运行${plain}"
     fi
-    if [[ "$website_backend" == "unknown" ]]; then
-        echo -e "网站服务状态：${yellow}无法识别，请检查网站配置${plain}"
-    elif panel_has_reverse_proxy || [[ -f /etc/sx-ui-caddy/active ]]; then
-        if check_web_server_status; then
-            echo -e "$(web_server_name) 状态：${green}运行中${plain}"
+    if panel_has_reverse_proxy; then
+        if check_nginx_runtime_status; then
+            echo -e "nginx 状态：${green}运行中${plain}"
         else
-            echo -e "$(web_server_name) 状态：${red}未运行${plain}"
+            echo -e "nginx 状态：${red}未运行${plain}"
         fi
     fi
     echo "----------------------------------------------"
@@ -1132,7 +1020,7 @@ show_finish_message() {
     echo -e "面板端口：${green}${panel_port}${plain}"
     echo -e "面板根路径：${green}${path_display}${plain}"
     if panel_has_reverse_proxy; then
-        echo -e "访问方式：${green}$(web_server_name) 反代${plain}"
+        echo -e "访问方式：${green}Nginx 反代${plain}"
         echo -e "反代域名：${green}${proxy_protocol}://${panel_nginx_proxy_host}${path_display}${plain}"
         echo -e "反代登录：${blue}${proxy_protocol}://${panel_nginx_proxy_host}${path_display}${plain}"
     elif panel_has_https; then
@@ -1296,8 +1184,7 @@ install_sx_ui() {
     fi
 
     if [[ "${existing_install:-0}" -eq 1 ]]; then
-        preserve_dir="/tmp/sx-ui-runtime-preserve-${arch}"
-        rm -rf "${preserve_dir}"
+        preserve_dir=$(mktemp -d) || exit 1
         preserve_runtime_binaries "${preserve_dir}"
     fi
 
@@ -1315,13 +1202,10 @@ install_sx_ui() {
 
     cd /usr/local/sx-ui || exit 1
     chmod +x /usr/local/sx-ui/sx-ui
-    chmod +x "/usr/local/sx-ui/bin/xray-linux-${arch}" 2>/dev/null || true
-    chmod +x "/usr/local/sx-ui/bin/sing-box-linux-${arch}" 2>/dev/null || true
+    chmod +x "/usr/local/sx-ui/bin/mihomo-linux-${arch}" "/usr/local/sx-ui/bin/nginx-naive-linux-${arch}" 2>/dev/null || true
     if [[ "${existing_install:-0}" -eq 1 ]]; then
         restore_runtime_binaries "${preserve_dir}"
         rm -rf "${preserve_dir}"
-    else
-        install_managed_singbox_runtime
     fi
     cp -f /usr/local/sx-ui/sx-ui.service /etc/systemd/system/
     sync_management_script
