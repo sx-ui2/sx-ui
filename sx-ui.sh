@@ -670,6 +670,9 @@ uninstall() {
     yellow "本次卸载将清除所有数据，建议如下："
     yellow "一、点击 sx-ui 面板中的“备份与恢复”，下载备份文件 sx-ui.db"
     yellow "二、手动备份 /etc/sx-ui/ 目录中的数据库与证书文件"
+    if [[ -f /etc/systemd/system/sx-ui-web-nginx.service ]]; then
+        yellow "卸载将停止内置 Nginx 网站服务，请先备份 /etc/nginx/sx-ui-web/ 和网站目录。"
+    fi
     echo
     readp "确定卸载，请按回车（退出请按 Ctrl+C）:" uninstall_confirm
     if [[ -n "${uninstall_confirm}" ]]; then
@@ -692,6 +695,10 @@ uninstall() {
         fi
     fi
 
+    if [[ -f /etc/systemd/system/sx-ui-web-nginx.service ]]; then
+        systemctl disable --now sx-ui-web-nginx || return 1
+        rm -f /etc/systemd/system/sx-ui-web-nginx.service
+    fi
     systemctl stop sx-ui >/dev/null 2>&1
     systemctl disable sx-ui >/dev/null 2>&1
     rm -f /etc/systemd/system/sx-ui.service
@@ -1017,6 +1024,10 @@ show_naive_nginx_status() {
 }
 
 check_nginx_status() {
+    if [[ -f /etc/systemd/system/sx-ui-web-nginx.service ]]; then
+        systemctl is-active --quiet sx-ui-web-nginx >/dev/null 2>&1
+        return $?
+    fi
     systemctl is-active --quiet nginx >/dev/null 2>&1
 }
 

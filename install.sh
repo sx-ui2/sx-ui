@@ -543,6 +543,10 @@ check_naive_nginx_runtime_status() {
 }
 
 check_nginx_runtime_status() {
+    if [[ -f /etc/systemd/system/sx-ui-web-nginx.service ]]; then
+        systemctl is-active --quiet sx-ui-web-nginx >/dev/null 2>&1
+        return $?
+    fi
     systemctl is-active --quiet nginx >/dev/null 2>&1
 }
 
