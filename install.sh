@@ -356,29 +356,33 @@ current_ssh_port() {
         || echo "22"
 }
 
-allow_port_via_ufw() {
-    local port="$1"
-    local ssh_port=""
-
+ufw_active() {
+    local status
     command -v ufw >/dev/null 2>&1 || return 1
-    if ! ufw status 2>/dev/null | grep -q "^Status: active"; then
+    status=$(LC_ALL=C ufw status 2>/dev/null) || return 1
+    [[ "$status" == "Status: active"* ]]
+}
+
+ufw_tcp_allowed() {
+    LC_ALL=C ufw status | awk -v port="$1/tcp" '
+        $1 == port && $2 == "ALLOW" && $3 == "Anywhere" { found=1 }
+        END { exit !found }'
+}
+
+allow_port_via_ufw() {
+    local port="$1" status
+    status=$(LC_ALL=C ufw status) || return 1
+    if awk -v port="$port" '
+        $1 == port || $1 == port "/tcp" {
+            sub(/ \(v6\)/, "")
+            if ($2 != "ALLOW" || $3 != "Anywhere") restricted=1
+        }
+        END {exit !restricted}' <<< "$status"; then
+        yellow "UFW 对 ${port}/tcp 已有限制，未更改，请手动核对。"
         return 1
     fi
-
-    ssh_port="$(current_ssh_port)"
-    ufw allow "${ssh_port}/tcp" >/dev/null 2>&1 || true
-    ufw allow "${port}/tcp" >/dev/null 2>&1 || true
-    ufw reload >/dev/null 2>&1 || true
-
-    if ufw status 2>/dev/null | grep -Eq "^${port}/tcp[[:space:]]"; then
-        green "已通过 UFW 放行面板端口 ${port}/tcp"
-        if [[ "${ssh_port}" != "${port}" ]]; then
-            green "已通过 UFW 保留 SSH 端口 ${ssh_port}/tcp"
-        fi
-        return 0
-    fi
-
-	return 1
+    ufw_tcp_allowed "$port" && return 0
+    LC_ALL=C ufw allow "$port/tcp" && ufw_tcp_allowed "$port"
 }
 
 persist_iptables_rules() {
@@ -448,43 +452,251 @@ allow_port_via_iptables() {
 
 allow_port_in_firewall() {
     local port="$1"
-    local opened=0
 
     [[ -z "${port}" ]] && return 0
 
-    if command -v firewall-cmd >/dev/null 2>&1; then
-        if systemctl is-active --quiet firewalld 2>/dev/null; then
-            firewall-cmd --permanent --add-port="${port}/tcp" >/dev/null 2>&1 || true
-            firewall-cmd --reload >/dev/null 2>&1 || true
-            if firewall-cmd --quiet --query-port="${port}/tcp" >/dev/null 2>&1; then
-                green "已在 firewalld 中放行面板端口 ${port}/tcp"
-                opened=1
-            fi
+    if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
+        if firewall-cmd --permanent --add-port="${port}/tcp" && firewall-cmd --add-port="${port}/tcp" &&
+            firewall-cmd --quiet --query-port="${port}/tcp"; then
+            green "已在 firewalld 中放行 ${port}/tcp"
+            return 0
+        fi
+    elif ufw_active; then
+        if allow_port_via_ufw "$port"; then
+            green "已在 UFW 中放行 ${port}/tcp"
+            return 0
+        fi
+    elif allow_port_via_iptables "${port}"; then
+        return 0
+    fi
+    yellow "无法确认 ${port}/tcp 已放行，请检查防火墙和云平台安全规则。"
+    return 1
+}
+
+# Only take over an empty filter or the stock OCI filter, plus simple SSH,
+# web and sx-ui allowances. Never translate arbitrary administrator rules.
+ufw_migration_ports() {
+    awk -v ssh="$1" -v panel="$2" '
+        /^#/ || /^$/ || /^\*filter$/ || /^COMMIT$/ { next }
+        /^:(INPUT|OUTPUT|FORWARD) ACCEPT / { next }
+        /^:InstanceServices - / { oci=1; next }
+        /^-A InstanceServices / { next }
+        $0 == "-A OUTPUT -d 169.254.0.0/16 -j InstanceServices" { cloud=1; next }
+        $0 == "-A FORWARD -j REJECT --reject-with icmp-host-prohibited" { forward=1; next }
+        $0 == "-A INPUT -j REJECT --reject-with icmp-host-prohibited" { reject=1; next }
+        /^-A INPUT / && reject { exit 1 }
+        $0 == "-A INPUT -i lo -j ACCEPT" ||
+        $0 == "-A INPUT -p icmp -j ACCEPT" ||
+        $0 == "-A INPUT -m state --state RELATED,ESTABLISHED -j ACCEPT" { next }
+        /^-A INPUT -p tcp (-m state --state NEW )?-m tcp --dport [0-9]+ -j ACCEPT$/ {
+            p=$(NF-2)
+            if (p != ssh && p != panel && p != 22 && p != 80 && p != 443) exit 1
+            if (!seen[p]++) print p
+            next
+        }
+        { exit 1 }
+        END { if (oci != cloud || (reject || forward) && !oci) exit 1 }
+    ' "$3"
+}
+
+restore_install_firewall() {
+    local dir="$1" failed=0
+    touch "$dir/rollback-started"
+    if [[ -e "$dir/enabling" ]]; then
+        ufw --force disable >/dev/null 2>&1 || failed=1
+    fi
+    [[ ! -s "$dir/v4" ]] || iptables-restore -w 10 < "$dir/v4" || failed=1
+    [[ ! -s "$dir/v6" ]] || ip6tables-restore -w 10 < "$dir/v6" || failed=1
+    if [[ -d "$dir/ufw" ]]; then
+        cp -a "$dir/ufw/." /etc/ufw/ || failed=1
+    fi
+    if [[ -f "$dir/persistent" ]]; then
+        DEBIAN_FRONTEND=noninteractive apt-get -y --no-download install "$dir"/*.deb || return 1
+        cp -a "$dir/iptables/." /etc/iptables/ || return 1
+        systemctl enable netfilter-persistent || return 1
+    fi
+    return "$failed"
+}
+
+stage_ufw_rules() {
+    local dir="$1" ssh_port="$2" web_port="$3" port family cmd rule source prefix
+    local -a args
+    grep -Eq '^MANAGE_BUILTINS="?no"?$' /etc/default/ufw || return 1
+    if grep -Eq '^-A ufw6?-user-(input|forward|output) ' /etc/ufw/user{,6}.rules 2>/dev/null; then
+        yellow "已存在自定义 UFW 配置，不自动接管。"
+        return 1
+    fi
+    cp -a /etc/ufw "$dir/" || return 1
+    if grep -q '^:InstanceServices ' "$dir/v4"; then
+        # Put OCI metadata and storage restrictions before UFW output allowances.
+        grep -q '^-A InstanceServices ' "$dir/v4" || return 1
+        awk 'NR==FNR {
+            if (/^:InstanceServices / || /^-A InstanceServices /) rules=rules $0 "\n"
+            next
+        }
+        !added && /^-A ufw-before-/ {
+            printf "%s", rules
+            print "-A ufw-before-output -d 169.254.0.0/16 -j InstanceServices"
+            added=1
+        }
+        { print }
+        END { if (!added) exit 1 }' "$dir/v4" "$dir/ufw/before.rules" > "$dir/oci.rules" || return 1
+        install -m 640 "$dir/oci.rules" /etc/ufw/before.rules || return 1
+    fi
+    ufw allow "$ssh_port/tcp" || return 1
+    if [[ -n "$web_port" && "$web_port" != "$ssh_port" ]]; then
+        ufw allow "$web_port/tcp" || return 1
+    fi
+    for family in v4 v6; do
+        while read -r port; do
+            [[ -n "$port" && "$port" != "$ssh_port" && "$port" != "$web_port" ]] || continue
+            [[ "$port" != "$panel_port" ]] || continue
+            source=0.0.0.0/0
+            [[ "$family" == v4 ]] || source=::/0
+            ufw allow proto tcp from "$source" to any port "$port" || return 1
+        done < "$dir/ports.$family"
+    done
+    [[ ! -e "$dir/rollback-started" ]] && touch "$dir/enabling" || return 1
+    ufw --force enable || return 1
+    ufw_active && ufw_tcp_allowed "$ssh_port" || return 1
+    [[ -z "$web_port" ]] || ufw_tcp_allowed "$web_port" || return 1
+    if grep -q '^:InstanceServices ' "$dir/v4"; then
+        iptables -C ufw-before-output -d 169.254.0.0/16 -j InstanceServices || return 1
+    fi
+    # UFW appends its jumps. Remove only the preflighted legacy rules once
+    # its default deny and our SSH allowance are both in effect.
+    for family in v4 v6; do
+        cmd=iptables
+        [[ "$family" == v4 ]] || cmd=ip6tables
+        if [[ "$family" == v6 ]] && ! grep -Eq '^IPV6="?yes"?$' /etc/default/ufw; then
+            grep -q '^-A ' "$dir/v6" && return 1
+            continue
+        fi
+        prefix=ufw
+        [[ "$family" == v4 ]] || prefix=ufw6
+        "$cmd" -C INPUT -j "${prefix}-before-input" || return 1
+        "$cmd" -S INPUT | grep -Fxq -- '-P INPUT DROP' || return 1
+        for port in "$ssh_port" "$web_port"; do
+            [[ -n "$port" ]] || continue
+            "$cmd" -C "${prefix}-user-input" -p tcp --dport "$port" -j ACCEPT || return 1
+        done
+    done
+    for family in v4 v6; do
+        cmd=iptables
+        [[ "$family" == v4 ]] || cmd=ip6tables
+        if grep -q '^-A INPUT -j REJECT ' "$dir/$family"; then
+            "$cmd" -w 10 -D INPUT -j REJECT --reject-with icmp-host-prohibited || return 1
+        fi
+        while read -r rule; do
+            case "$rule" in
+                "-A INPUT -j REJECT "*) continue ;;
+                "-A INPUT "*|"-A FORWARD "*|"-A OUTPUT "*) ;;
+                *) continue ;;
+            esac
+            read -r -a args <<< "${rule#-A }"
+            "$cmd" -w 10 -D "${args[@]}" || return 1
+        done < "$dir/$family"
+    done
+    systemctl enable --now ufw && ufw_active && [[ ! -f "$dir/rollback-started" ]]
+}
+
+prepare_install_ufw() (
+    local ssh_port="$1" web_port="$2" dir family cmd plan pkg version timer
+    export LC_ALL=C DEBIAN_FRONTEND=noninteractive
+    command -v systemd-run >/dev/null || return 1
+    if systemctl is-active --quiet nftables || systemctl is-active --quiet docker; then
+        yellow "检测到 nftables 或 Docker，保留现有防火墙。"
+        return 1
+    fi
+    if command -v nft >/dev/null; then
+        local tables
+        tables=$(nft list tables) || return 1
+        if grep -Evq '^(table (ip|ip6) filter)?$' <<< "$tables"; then
+            yellow "检测到其他 nftables 表，保留原配置。"
+            return 1
         fi
     fi
-
-	if [[ ${opened} -eq 0 ]] && allow_port_via_ufw "${port}"; then
-		opened=1
-	fi
-
-    if [[ ${opened} -eq 0 ]] && allow_port_via_iptables "${port}"; then
-        opened=1
+    dir=$(mktemp -d /root/sx-ui-firewall.XXXXXXXX) || return 1
+    cd "$dir" || return 1
+    for family in v4 v6; do
+        cmd=iptables
+        [[ "$family" == v4 ]] || cmd=ip6tables
+        if command -v "${cmd}-save" >/dev/null; then
+            "${cmd}-save" > "$family" || return 1
+            if [[ -s "$family" ]]; then
+                "${cmd}-restore" --test < "$family" || return 1
+            fi
+        elif command -v "$cmd" >/dev/null; then
+            return 1
+        else
+            touch "$family" || return 1
+        fi
+        if ! ufw_migration_ports "$ssh_port" "$panel_port" "$family" > "ports.$family"; then
+            yellow "存在自定义 ${family} 规则，不自动切换防火墙。"
+            return 1
+        fi
+        if [[ -f "/etc/iptables/rules.$family" ]] &&
+            ! diff -q <(grep -E '^(-A|\*|:)' "$family" | sed -E 's/ \[[0-9]+:[0-9]+\]$//') \
+                <(grep -E '^(-A|\*|:)' "/etc/iptables/rules.$family" | sed -E 's/ \[[0-9]+:[0-9]+\]$//') >/dev/null; then
+            yellow "持久化规则与当前规则不同，保留原配置。"
+            return 1
+        fi
+    done
+    if grep -q '^:InstanceServices ' v6; then
+        yellow "检测到非标准 IPv6 云平台规则，已保留原配置。"
+        return 1
     fi
-
-	if [[ ${opened} -eq 0 ]]; then
-		yellow "未检测到可用的 firewalld/UFW/iptables，已跳过自动放行面板端口。"
-	fi
-}
+    if ! command -v ufw >/dev/null; then
+        plan=$(apt-get -s install --no-install-recommends ufw) || return 1
+        if grep '^Remv ' <<< "$plan" | grep -Evq '^Remv (iptables-persistent|netfilter-persistent) '; then
+            yellow "安装 UFW 会移除其他软件包，已跳过。"
+            return 1
+        fi
+        if grep -q '^Remv ' <<< "$plan"; then
+            systemctl is-enabled --quiet netfilter-persistent || return 1
+            cp -a /etc/iptables "$dir/" || return 1
+            for pkg in $(awk '/^Remv /{print $2}' <<< "$plan"); do
+                version=$(dpkg-query -W -f='${Version}' "$pkg") || return 1
+                apt-get download "$pkg=$version" || return 1
+            done
+            touch persistent || return 1
+        fi
+        apt-get -y --download-only --no-install-recommends install ufw || return 1
+    fi
+    yellow "准备启用 UFW，原防火墙备份：$dir"
+    timer="sx-ui-rollback-${dir##*.}"
+    declare -f restore_install_firewall > "$dir/rollback.sh" || return 1
+    printf 'restore_install_firewall %q\n' "$dir" >> "$dir/rollback.sh" || return 1
+    systemd-run --quiet --unit="$timer" --on-active=5min /bin/bash "$dir/rollback.sh" || return 1
+    if ! { command -v ufw >/dev/null || apt-get -y --no-download --no-install-recommends install ufw; } ||
+        [[ -e "$dir/rollback-started" ]] ||
+        ! stage_ufw_rules "$dir" "$ssh_port" "$web_port"; then
+        red "UFW 切换失败，正在恢复原有规则。"
+        if systemctl start "$timer.service"; then
+            systemctl stop "$timer.timer"
+        else
+            red "自动恢复未完成，请使用 $dir 中的备份检查防火墙。"
+        fi
+        return 1
+    fi
+    systemctl stop "$timer.timer" || return 1
+    green "已启用 UFW，保留 SSH ${ssh_port}/tcp。"
+)
 
 enable_firewall_for_first_install() {
     local ssh_port=""
 
     ssh_port="$(current_ssh_port)"
+    ufw_active && return 0
 
+    if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
+        return 0
+    fi
+    if [[ "$release" == ubuntu || "$release" == debian ]]; then
+        prepare_install_ufw "$ssh_port" "${1:-}"
+        return $?
+    fi
     if command -v firewall-cmd >/dev/null 2>&1; then
-        if systemctl is-active --quiet firewalld 2>/dev/null; then
-            return 0
-        fi
         if command -v firewall-offline-cmd >/dev/null 2>&1; then
             firewall-offline-cmd --add-service=ssh >/dev/null 2>&1 || true
             firewall-offline-cmd --add-port="${ssh_port}/tcp" >/dev/null 2>&1 || true
@@ -495,17 +707,6 @@ enable_firewall_for_first_install() {
             firewall-cmd --permanent --add-port="${ssh_port}/tcp" >/dev/null 2>&1 || true
             firewall-cmd --reload >/dev/null 2>&1 || true
             green "已启用 firewalld，并保留 SSH 端口 ${ssh_port}/tcp"
-            return 0
-        fi
-    fi
-
-    if command -v ufw >/dev/null 2>&1; then
-        if ufw status 2>/dev/null | grep -q "^Status: active"; then
-            return 0
-        fi
-        ufw allow "${ssh_port}/tcp" >/dev/null 2>&1 || true
-        if ufw --force enable >/dev/null 2>&1; then
-            green "已启用 UFW，并保留 SSH 端口 ${ssh_port}/tcp"
             return 0
         fi
     fi
@@ -655,18 +856,25 @@ panel_has_https() {
 }
 
 allow_panel_port_when_safe() {
-    enable_firewall_for_first_install || true
-
-    if panel_has_https; then
-        allow_port_in_firewall "${panel_port}"
-        return 0
-    fi
-
+    local public_port=""
     if panel_has_reverse_proxy; then
+        public_port=80
+        [[ "$panel_nginx_proxy_https" != true ]] || public_port=443
         yellow "已启用 Nginx 反代，跳过自动放行面板直连端口 ${panel_port}。"
-        return 0
+    elif panel_has_https; then
+        public_port="$panel_port"
     fi
 
+    if ! enable_firewall_for_first_install "$public_port"; then
+        yellow "未自动启用防火墙，请确认 SSH 和网站端口规则。"
+        if [[ "$release" == ubuntu || "$release" == debian ]]; then
+            return 1
+        fi
+    fi
+    if [[ -n "$public_port" ]]; then
+        allow_port_in_firewall "$public_port"
+        return $?
+    fi
     yellow "未配置 HTTPS 证书，已跳过自动放行面板端口 ${panel_port}。"
     yellow "请使用下方 SSH 隧道访问；如确需公网直连，可安装后在管理脚本里手动选择“放行面板端口”。"
 }
@@ -933,6 +1141,9 @@ configure_after_install() {
     if [[ ${existing_install} -eq 1 ]]; then
         yellow "检测到已安装 sx-ui，已自动保留原有面板登录信息与证书。"
         load_current_panel_settings
+        if panel_has_reverse_proxy; then
+            allow_panel_port_when_safe
+        fi
         return 0
     fi
 
