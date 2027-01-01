@@ -759,35 +759,41 @@ enable_panel_autostart() {
     fi
 }
 
-preserve_runtime_binaries() {
-    local source_bin_dir="/usr/local/sx-ui/bin"
-    local preserve_dir="$1"
-    local file=""
-
-    [[ -d "${source_bin_dir}" ]] || return 0
-
-    mkdir -p "${preserve_dir}"
+copy_runtime_files() {
+    local src="$1" dst="$2" file suffix manifest
+    [[ -d "$src/bin" ]] || return 0
+    mkdir -p "$dst/bin" || exit 1
     for file in "masque-warp-linux-${arch}" masque-warp-config.json usque-config.json usque-state.json; do
-        if [[ -f "${source_bin_dir}/${file}" ]]; then
-            cp -f "${source_bin_dir}/${file}" "${preserve_dir}/${file}" || exit 1
+        if [[ -f "$src/bin/$file" && ! -L "$src/bin/$file" ]]; then
+            cp -p "$src/bin/$file" "$dst/bin/$file" || exit 1
         fi
+    done
+    for file in "mihomo-linux-${arch}" "nginx-naive-linux-${arch}"; do
+        if [[ "$3" == restore && ! -f "$dst/bin/$file" ]]; then
+            continue
+        fi
+        for suffix in "" ".previous"; do
+            [[ -f "$src/bin/$file$suffix" && -x "$src/bin/$file$suffix" && ! -L "$src/bin/$file$suffix" ]] || continue
+            cp -p "$src/bin/$file$suffix" "$dst/bin/$file$suffix" || exit 1
+            if [[ "$file" == nginx-naive-* ]]; then
+                manifest="nginx-naive-versions.txt$suffix"
+                if [[ -f "$src/$manifest" && ! -L "$src/$manifest" ]]; then
+                    cp -p "$src/$manifest" "$dst/$manifest" || exit 1
+                elif [[ "$3" == restore ]]; then
+                    rm -f "$dst/$manifest" || exit 1
+                fi
+            fi
+        done
     done
 }
 
+preserve_runtime_binaries() {
+    copy_runtime_files /usr/local/sx-ui "$1" preserve
+}
+
 restore_runtime_binaries() {
-    local preserve_dir="$1"
     local target_bin_dir="/usr/local/sx-ui/bin"
-    local file=""
-
-    [[ -d "${preserve_dir}" ]] || return 0
-
-    mkdir -p "${target_bin_dir}"
-    for file in "masque-warp-linux-${arch}" masque-warp-config.json usque-config.json usque-state.json; do
-        if [[ -f "${preserve_dir}/${file}" ]]; then
-            cp -f "${preserve_dir}/${file}" "${target_bin_dir}/${file}" || exit 1
-        fi
-    done
-
+    copy_runtime_files "$1" /usr/local/sx-ui restore
     chmod +x "${target_bin_dir}/nginx-naive-linux-${arch}" 2>/dev/null || true
     chmod +x "${target_bin_dir}/masque-warp-linux-${arch}" 2>/dev/null || true
 }
