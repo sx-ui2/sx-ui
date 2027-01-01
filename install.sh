@@ -182,9 +182,8 @@ install_base() {
 
 resolve_latest_sxui_release() {
     curl -Ls "https://api.github.com/repos/sx-ui2/sx-ui/releases?per_page=20" \
-        | grep '"tag_name":' \
-        | sed -E 's/.*"([^"]+)".*/\1/' \
-        | grep -E '^(26\.|0\.)' \
+        | grep -Eo '"tag_name"[[:space:]]*:[[:space:]]*"[0-9]+\.[0-9]+\.[0-9]+"' \
+        | cut -d '"' -f 4 \
         | head -n 1
 }
 
